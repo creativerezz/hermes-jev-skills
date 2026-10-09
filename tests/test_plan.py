@@ -74,6 +74,61 @@ def run(command, answer, **kwargs):
     return result, transport
 
 
+def _jwt(claims):
+    import base64
+    enc = lambda obj: base64.urlsafe_b64encode(json.dumps(obj).encode()).decode().rstrip("=")
+    return f"{enc({'alg': 'none'})}.{enc(claims)}.sig"
+
+
+def codex_sse(steps, terminal="response.completed"):
+    text = json.dumps({"steps": steps})
+    events = [{"type": "response.created", "response": {"instructions": "x" * 50}},
+              {"type": "response.output_text.delta", "delta": text[:10]},
+              {"type": "response.output_text.delta", "delta": text[10:]},
+              {"type": "response.output_text.done", "text": text},
+              {"type": terminal, "response": {"usage": {"input_tokens": 900, "output_tokens": 40,
+                                                         "total_tokens": 940}}}]
+    return "".join(f"event: {e['type']}\ndata: {json.dumps(e)}\n\n" for e in events).encode()
+
+
+class CodexEndpointTests(unittest.TestCase):
+    TOKEN = _jwt({"https://api.openai.com/auth": {"chatgpt_account_id": "acct-1"}})
+    CODEX = {"key": TOKEN, "model": "gpt-6-luna", "base_url": "https://chatgpt.com/backend-api/codex"}
+
+    def test_only_the_official_host_is_codex(self):
+        self.assertTrue(P.is_codex_endpoint("https://chatgpt.com/backend-api/codex"))
+        for url in ("http://chatgpt.com/backend-api/codex", "https://chatgpt.com.evil.io/backend-api/codex",
+                    "https://openrouter.ai/api/v1", "https://chatgpt.com/backend-api/other"):
+            self.assertFalse(P.is_codex_endpoint(url), url)
+
+    def test_a_codex_plan_goes_to_responses_streamed_and_parses(self):
+        transport = Recorder(codex_sse([step("open_app", "Safari")]))
+        result = P.plan("Open Safari", transport=transport, credentials=self.CODEX)
+        self.assertEqual(result["status"], "planned")
+        self.assertEqual(result["steps"][0]["target"], "Safari")
+        call = transport.calls[0]
+        self.assertTrue(call["url"].endswith("/backend-api/codex/responses"))
+        body = call["body"]
+        self.assertTrue(body["stream"])
+        self.assertFalse(body["store"])
+        self.assertEqual(body["text"]["format"]["type"], "json_schema")
+        self.assertNotIn("messages", body)
+        self.assertIn("Command: Open Safari", body["input"][0]["content"][0]["text"])
+        self.assertEqual(call["headers"]["ChatGPT-Account-ID"], "acct-1")
+        self.assertEqual(call["headers"]["Accept"], "text/event-stream")
+        self.assertEqual(result["usage"]["total_tokens"], 940)
+
+    def test_an_incomplete_codex_reply_is_truncated_not_run(self):
+        transport = Recorder(codex_sse([step("open_app", "Safari")], terminal="response.incomplete"))
+        result = P.plan("Open Safari", transport=transport, credentials=self.CODEX)
+        self.assertEqual((result["status"], result["reason"]), ("fallback", "truncated"))
+
+    def test_a_non_codex_endpoint_keeps_chat_completions(self):
+        result, transport = run("Open Safari", reply([step("open_app", "Safari")]))
+        self.assertTrue(transport.calls[0]["url"].endswith("/chat/completions"))
+        self.assertIn("messages", transport.calls[0]["body"])
+
+
 class RequestTests(unittest.TestCase):
     """What is sent decides both the latency and what the model can be talked into."""
 

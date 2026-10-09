@@ -27,6 +27,7 @@ spoken command need not be planned twice however it was transcribed (see ``cache
 """
 from __future__ import annotations
 
+import base64
 import hashlib
 import json
 import os
@@ -161,6 +162,110 @@ def build_request(command: str, front_app: str = "", running_apps: Sequence[str]
     if "openrouter.ai" in (urlsplit(base_url).hostname or ""):
         body["reasoning"] = {"enabled": False}
     return body
+
+
+# ── Codex (ChatGPT subscription) endpoint ───────────────────────────────────
+# chatgpt.com/backend-api/codex speaks the Responses API, streamed, not chat completions.
+# The bearer is a ChatGPT OAuth access token supplied by the caller in TEXT_MODEL_API_KEY
+# (jevkit never reads, refreshes or stores another program's OAuth tokens: refresh tokens
+# rotate, and spending one here would log the owner's Codex CLI out). Only the official
+# host is treated this way, so a custom proxy keeps the plain chat-completions path.
+
+CODEX_EFFORT_DEFAULT = "low"
+
+
+def is_codex_endpoint(base_url: str) -> bool:
+    try:
+        parts = urlsplit(base_url)
+    except ValueError:
+        return False
+    path = parts.path.rstrip("/")
+    return (parts.scheme == "https" and (parts.hostname or "") == "chatgpt.com"
+            and parts.port in (None, 443)
+            and (path == "/backend-api/codex" or path.startswith("/backend-api/codex/")))
+
+
+def codex_request(chat_body: Mapping[str, Any], effort: str = CODEX_EFFORT_DEFAULT) -> Dict[str, Any]:
+    """The chat-completions body ``build_request`` makes, as a Codex Responses body."""
+    messages = chat_body.get("messages") or []
+    system = "\n\n".join(str(m.get("content", "")) for m in messages if m.get("role") == "system")
+    user = [{"role": "user", "content": [{"type": "input_text", "text": str(m.get("content", ""))}]}
+            for m in messages if m.get("role") == "user"]
+    schema = ((chat_body.get("response_format") or {}).get("json_schema") or {})
+    body: Dict[str, Any] = {
+        "model": chat_body.get("model"),
+        "instructions": system,
+        "input": user,
+        "stream": True,           # the backend refuses non-streamed requests
+        "store": False,
+        "text": {"format": {"type": "json_schema", "name": schema.get("name", "plan"),
+                            "strict": bool(schema.get("strict", True)),
+                            "schema": schema.get("schema", {})}},
+    }
+    if effort and effort != "default":
+        body["reasoning"] = {"effort": effort}
+    return body
+
+
+def codex_headers(token: str) -> Dict[str, str]:
+    """Account headers the backend derives from the OAuth JWT (no signature check here:
+    the token is only read for routing claims, never trusted for anything local)."""
+    headers = {"Accept": "text/event-stream", "originator": "codex_cli_rs"}
+    try:
+        part = token.split(".")[1]
+        claims = json.loads(base64.urlsafe_b64decode(part + "=" * (-len(part) % 4)))
+        auth = claims.get("https://api.openai.com/auth", {}) if isinstance(claims, dict) else {}
+        account = auth.get("chatgpt_account_id")
+        if isinstance(account, str) and account:
+            headers["ChatGPT-Account-ID"] = account
+        residency = auth.get("chatgpt_data_residency") or auth.get("chatgpt_compute_residency")
+        if isinstance(residency, str) and residency.strip():
+            headers["x-openai-internal-codex-residency"] = residency.strip()
+    except Exception:  # noqa: BLE001 - a malformed token surfaces as the server's 401
+        pass
+    return headers
+
+
+def codex_to_chat(raw: bytes) -> bytes:
+    """A streamed Responses reply, reshaped as the chat-completions JSON parse_response reads."""
+    text_parts: List[str] = []
+    final_text: Optional[str] = None
+    finish = "stop"
+    refusal = ""
+    usage: Dict[str, Any] = {}
+    for line in raw.decode("utf-8", "replace").splitlines():
+        line = line.strip()
+        if not line.startswith("data:"):
+            continue
+        try:
+            event = json.loads(line[5:].strip())
+        except ValueError:
+            continue
+        if not isinstance(event, dict):
+            continue
+        kind = event.get("type")
+        if kind == "response.output_text.delta":
+            text_parts.append(str(event.get("delta", "")))
+        elif kind == "response.output_text.done" and isinstance(event.get("text"), str):
+            final_text = event["text"]
+        elif kind == "response.refusal.done":
+            refusal = str(event.get("refusal") or "refused")
+        elif kind in ("response.completed", "response.incomplete", "response.failed"):
+            response = event.get("response") or {}
+            if kind == "response.incomplete":
+                finish = "length"
+            if kind == "response.failed":
+                raise PlanError("transport_error", "codex response failed")
+            got = response.get("usage") or {}
+            if isinstance(got, dict):
+                usage = {"prompt_tokens": got.get("input_tokens"), "completion_tokens": got.get("output_tokens"),
+                         "total_tokens": got.get("total_tokens")}
+                usage = {k: v for k, v in usage.items() if isinstance(v, int)}
+    content = final_text if final_text is not None else "".join(text_parts)
+    message: Dict[str, Any] = {"role": "assistant", "content": content}
+    if refusal:
+        message["refusal"] = refusal
+    return json.dumps({"choices": [{"message": message, "finish_reason": finish}], "usage": usage}).encode()
 
 
 # ── credentials ──────────────────────────────────────────────────────────────
@@ -793,13 +898,20 @@ def plan(command: str, *, front_app: str = "", running_apps: Sequence[str] = (),
             memo.drop(CACHE_NAMESPACE, cached_key)
             return fallback("nothing_safe_planned", model=model, dropped=dropped)
         return result("planned", kept, model=model, dropped=dropped)
-    body = json.dumps(build_request(command, front_app, running_apps, model=model, base_url=base_url),
-                      separators=(",", ":")).encode("utf-8")
+    request = build_request(command, front_app, running_apps, model=model, base_url=base_url)
     headers = {"Authorization": f"Bearer {key}", "Content-Type": "application/json",
                "Accept": "application/json", "User-Agent": USER_AGENT}
+    codex = is_codex_endpoint(base_url)
+    if codex:
+        request = codex_request(request, os.environ.get("JEV_PLAN_EFFORT", CODEX_EFFORT_DEFAULT).strip().lower())
+        headers.update(codex_headers(key))
+    body = json.dumps(request, separators=(",", ":")).encode("utf-8")
+    url = f"{base_url}/responses" if codex else f"{base_url}/chat/completions"
     send = transport or _http_transport
     try:
-        raw = send(f"{base_url}/chat/completions", body, headers, timeout)
+        raw = send(url, body, headers, timeout)
+        if codex:
+            raw = codex_to_chat(raw)
         steps = parse_response(raw)
     except PlanError as error:
         return fallback(error.code, model=model)
