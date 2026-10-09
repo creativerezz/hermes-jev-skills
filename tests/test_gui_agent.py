@@ -970,6 +970,26 @@ class MainTests(unittest.TestCase):
                                   "--max-steps", "1"], driver=FakeDriver(failing=failing))
         self.assertEqual(len(driver.named("click")), 1)
 
+    def test_a_system_overlay_above_everything_is_not_the_front_window(self):
+        windows = [{"pid": 5, "window_id": 1, "app_name": "Dock", "title": "App Icon Window",
+                    "layer": 20, "z_index": 9999, "is_on_screen": True},
+                   {"pid": 7, "window_id": 2, "app_name": "Notes", "title": "Notes",
+                    "layer": 0, "z_index": 100, "is_on_screen": True}]
+        self.assertEqual(gui.front_window(windows)["window_id"], 2)
+
+    def test_stage_manager_thumbnails_are_never_a_target(self):
+        thumb = {"window_id": 9, "pid": 700, "app_name": "WindowManager", "title": "App Icon Window",
+                 "layer": 0, "z_index": 999, "is_on_screen": True, "on_current_space": True}
+        driver = FakeDriver(windows=[thumb] + WINDOWS)
+        self.assertEqual(gui.front_window(gui.list_windows(driver))["window_id"], 22)
+
+    def test_a_pid_without_a_window_aims_at_that_apps_front_window(self):
+        driver = FakeDriver()
+        where = {"pid": 30, "window_id": None}
+        self.assertTrue(gui._aim(driver, where))
+        self.assertEqual(where["pid"], 30)
+        self.assertIn(where["window_id"], [w["window_id"] for w in WINDOWS if w["pid"] == 30])
+
     def test_without_the_flag_pid_and_window_id_are_still_required(self):
         with self.assertRaises(SystemExit) as stop, contextlib.redirect_stderr(io.StringIO()):
             gui.main(["--goal", "Open Storage"])

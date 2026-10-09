@@ -916,18 +916,27 @@ JEV_KINDS = {"click": "click", "type_text": "type"}
 # The driver draws its agent cursor in a window of its own that is always on top, so
 # "the frontmost window" would otherwise always be the driver's overlay.
 _DRIVER_APPS = {"cua driver"}
+# System surfaces that list ordinary-looking layer-0 windows above the real front app:
+# Stage Manager (WindowManager) reports its side-strip thumbnails as "App Icon Window".
+# None of them is ever the window a spoken-style command means.
+_SYSTEM_APPS = {"windowmanager", "dock", "window server", "control center", "notification center"}
 
 
 def list_windows(driver: Driver) -> list[dict]:
     res = driver.tool("list_windows", {}, timeout=15)
     found = (res.get("result", {}).get("structuredContent") or {}).get("windows") or []
-    return [w for w in found if _fold(w.get("app_name", "")) not in _DRIVER_APPS]
+    return [w for w in found if _fold(w.get("app_name", "")) not in _DRIVER_APPS | _SYSTEM_APPS]
 
 
-def _frontness(window: dict) -> tuple[bool, int]:
+def _frontness(window: dict) -> tuple[bool, bool, int]:
     visible = bool(window.get("is_on_screen")) and window.get("on_current_space") is not False
+    # Layer 0 is an ordinary app window. Higher layers are system overlays (the Dock's
+    # "App Icon Window", status items, HUDs) that sit above everything by z-order and
+    # were being picked as "the front window" for a spoken-style command.
+    layer = window.get("layer")
+    normal = layer is None or layer == 0
     z = window.get("z_index")
-    return visible, z if isinstance(z, int) and not isinstance(z, bool) else -1
+    return visible, normal, z if isinstance(z, int) and not isinstance(z, bool) else -1
 
 
 def front_window(windows: list[dict]) -> dict | None:
@@ -1024,7 +1033,12 @@ def _aim(driver: Driver, where: dict) -> bool:
     """Make sure there is a window to act on. A spoken-style command means the front one."""
     if where.get("pid") is not None and where.get("window_id") is not None:
         return True
-    front = front_window(list_windows(driver))
+    windows = list_windows(driver)
+    if where.get("pid") is not None:
+        # --pid without --window-id: that app's front window (a hotkey launcher knows
+        # the frontmost app, not its window).
+        windows = [w for w in windows if w.get("pid") == where["pid"]]
+    front = front_window(windows)
     if front is None:
         return False
     where["pid"], where["window_id"] = front.get("pid"), front.get("window_id")
