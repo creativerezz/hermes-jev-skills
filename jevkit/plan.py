@@ -210,7 +210,9 @@ def codex_request(chat_body: Mapping[str, Any], effort: str = CODEX_EFFORT_DEFAU
 def codex_headers(token: str) -> Dict[str, str]:
     """Account headers the backend derives from the OAuth JWT (no signature check here:
     the token is only read for routing claims, never trusted for anything local)."""
-    headers = {"Accept": "text/event-stream", "originator": "codex_cli_rs"}
+    # Third-party harnesses identify themselves to the official endpoint rather than
+    # borrowing the Codex CLI's identity; this matches what Hermes sends there.
+    headers = {"Accept": "text/event-stream", "originator": "hermes-agent"}
     try:
         part = token.split(".")[1]
         claims = json.loads(base64.urlsafe_b64decode(part + "=" * (-len(part) % 4)))
