@@ -927,6 +927,49 @@ class MainTests(unittest.TestCase):
                                                  "verified", "abstained", "regions_last", "actions"]))
         self.assertEqual((code, result["steps"]), (4, 1))
 
+    def test_the_agent_cursor_starts_at_the_pointer_and_glides_onto_the_target(self):
+        driver = FakeDriver()
+        positions = []
+        real_tool = driver.tool
+
+        def tool(name, args, timeout=90.0):
+            if name == "get_cursor_position":
+                driver.calls.append((name, dict(args)))
+                return {"result": {"structuredContent": {"x": 11, "y": 22}}}
+            return real_tool(name, args, timeout)
+        driver.tool = tool
+        self.main(["--pid", "30", "--window-id", "33", "--goal", "Open Storage", "--max-steps", "1"],
+                  driver=driver)
+        names = [name for name, _ in driver.calls]
+        session = driver.named("start_session")[0]["session"]
+        self.assertTrue(session.startswith("jev-"))
+        self.assertEqual(driver.named("set_agent_cursor_motion")[0]["idle_hide_ms"], gui.CURSOR_IDLE_HIDE_MS)
+        moves = driver.named("move_cursor")
+        self.assertGreaterEqual(len(moves), 2)
+        self.assertEqual((moves[0]["x"], moves[0]["y"]), (11.0, 22.0))
+        # Never the real pointer: window scope, aimed at the window being driven.
+        for move in moves:
+            self.assertEqual(move["scope"], "window")
+            self.assertEqual(move["target"], {"kind": "window", "pid": 30, "window_id": 33})
+        # The glide lands before the click, not after it.
+        self.assertLess(names.index("move_cursor", names.index("get_cursor_position") + 2),
+                        names.index("click"))
+        self.assertEqual(driver.named("end_session"), [{"session": session}])
+
+    def test_no_cursor_leaves_the_driver_defaults_alone(self):
+        for argv, env in ((["--no-cursor"], None), ([], {"JEV_CURSOR": "off"})):
+            _, _, driver = self.main(["--pid", "30", "--window-id", "33", "--goal", "Open Storage",
+                                      "--max-steps", "1"] + argv, env=env)
+            names = {name for name, _ in driver.calls}
+            self.assertFalse(names & {"move_cursor", "set_agent_cursor_motion", "get_cursor_position",
+                                      "start_session", "end_session"}, argv)
+
+    def test_a_failing_cursor_never_stops_the_click(self):
+        failing = {"move_cursor": "boom", "set_agent_cursor_motion": "boom", "get_cursor_position": "boom"}
+        _, _, driver = self.main(["--pid", "30", "--window-id", "33", "--goal", "Open Storage",
+                                  "--max-steps", "1"], driver=FakeDriver(failing=failing))
+        self.assertEqual(len(driver.named("click")), 1)
+
     def test_without_the_flag_pid_and_window_id_are_still_required(self):
         with self.assertRaises(SystemExit) as stop, contextlib.redirect_stderr(io.StringIO()):
             gui.main(["--goal", "Open Storage"])

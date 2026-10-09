@@ -134,6 +134,15 @@ table stays inside the 32-candidate contract once `reobserve` and `abstain` are 
 If the driver binary is missing or does not speak MCP, the runner prints one `FAIL:` line and
 exits 2. Set `CUA_DRIVER_BIN` or install the driver; do not retry the same command.
 
+**Agent cursor.** By default the runner keeps cua-driver's agent cursor visible for the
+whole run (idle hide raised to the driver's 60 s ceiling), starts it at the person's own
+pointer, and glides it onto each element (450 ms) just before a click or type lands. The
+overlay is labelled with the run's session (`jev-<pid>` unless `--session` is given) and
+disappears when the run ends its session. Every move is window-scoped, so the person's real
+pointer is never moved, and a failing cursor call is ignored rather than failing the action.
+`move_cursor` takes screen points here, the same space as each row's frame. `--no-cursor` or
+`JEV_CURSOR=off` leaves the driver's defaults alone (no session, no cursor calls).
+
 If the AX snapshot contains only window chrome and the macOS menu bar (as Epic Games
 Launcher can), the runner now stops with `no interactive elements observed` rather than
 asking Jev to click a global menu item. This is a *safe stop*, not proof that the app

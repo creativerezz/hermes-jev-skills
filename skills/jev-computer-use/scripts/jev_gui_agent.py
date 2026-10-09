@@ -530,6 +530,76 @@ def text_helper(goal: str, field_label: str, values: list[str]) -> str:
         return values[0]
 
 
+# ---------------------------------------------------------------- agent cursor
+#
+# cua-driver draws a per-session agent cursor overlay. By default it snaps to an AX
+# target with a short pulse and hides after 20 s idle, so a person watching barely
+# sees it. When enabled (main() does, unless --no-cursor or JEV_CURSOR=off), the
+# runner keeps it visible for the whole run, starts it at the person's own pointer,
+# and glides it onto each element before the click or type lands.
+#
+# Purely cosmetic, and it must stay that way: every move is window-scoped (it moves
+# the overlay, never the real pointer), and any failure is swallowed, so a cursor
+# problem can never change, delay beyond its glide, or fail an action.
+
+CURSOR: dict = {"on": False, "placed": False}
+CURSOR_GLIDE_MS = 450
+CURSOR_IDLE_HIDE_MS = 60000        # the driver's ceiling; a longer value is clamped to it
+
+
+def _cursor_call(driver: Driver, name: str, args: dict) -> dict:
+    try:
+        res = driver.tool(name, args, timeout=5.0)
+    except Exception:  # noqa: BLE001 - cosmetic; never let it reach the action
+        return {}
+    result = (res or {}).get("result") or {}
+    return {} if result.get("isError") else (result.get("structuredContent") or {})
+
+
+def cursor_setup(driver: Driver, session: str) -> None:
+    """Keep the session's cursor visible for the run and make its moves glide."""
+    if not (CURSOR["on"] and session):
+        return
+    _cursor_call(driver, "set_agent_cursor_motion", {
+        "session": session, "idle_hide_ms": CURSOR_IDLE_HIDE_MS,
+        "glide_duration_ms": CURSOR_GLIDE_MS})
+    _cursor_call(driver, "set_agent_cursor_enabled", {"session": session, "enabled": True})
+
+
+def _cursor_move(driver: Driver, session: str, pid, window_id, x: float, y: float) -> None:
+    # Window scope with an explicit window target: the overlay moves, the person's
+    # pointer does not. (scope=desktop would move the real pointer; never use it here.)
+    # The driver takes screen points here, the same space as each row's x/y.
+    if pid is None or window_id is None:
+        return
+    _cursor_call(driver, "move_cursor", {
+        "session": session, "x": float(x), "y": float(y), "scope": "window",
+        "target": {"kind": "window", "pid": int(pid), "window_id": int(window_id)}})
+
+
+def cursor_start(driver: Driver, session: str, pid, window_id) -> None:
+    """Put the agent cursor where the person's pointer is, once per run."""
+    if not (CURSOR["on"] and session) or CURSOR["placed"] or pid is None or window_id is None:
+        return
+    CURSOR["placed"] = True
+    here = _cursor_call(driver, "get_cursor_position", {"session": session})
+    if "x" in here and "y" in here:
+        _cursor_move(driver, session, pid, window_id, here["x"], here["y"])
+
+
+def cursor_glide(driver: Driver, session: str, pid, window_id, row: dict) -> None:
+    """Glide the agent cursor onto the element about to be acted on (screen points)."""
+    if not (CURSOR["on"] and session):
+        return
+    cursor_start(driver, session, pid, window_id)
+    try:
+        x = float(row["x"]) + float(row["w"]) / 2
+        y = float(row["y"]) + float(row["h"]) / 2
+    except (KeyError, TypeError, ValueError):
+        return
+    _cursor_move(driver, session, pid, window_id, x, y)
+
+
 # ---------------------------------------------------------------- execution
 
 
@@ -546,6 +616,7 @@ def execute(driver: Driver, pid: int, window_id: int, session: str,
         token = next((r["token"] for r in rows if r.get("cid") == action), None)
         for r in rows:
             if r["token"] == token:
+                cursor_glide(driver, session, pid, window_id, r)
                 res = driver.tool("click", with_session({
                     "pid": pid, "window_id": window_id,
                     "element_token": token, "delivery_mode": "background",
@@ -557,6 +628,7 @@ def execute(driver: Driver, pid: int, window_id: int, session: str,
         for r in rows:
             if r["token"] == token:
                 text = literal or text_helper(goal, r["label"], values)
+                cursor_glide(driver, session, pid, window_id, r)
                 res = driver.tool("type_text", with_session({
                     "pid": pid, "window_id": window_id,
                     "element_token": token, "text": text,
@@ -1212,8 +1284,19 @@ def main(argv: list[str] | None = None) -> int:
     p.add_argument("--values", default="", help="Pipe-separated pool for typed fields.")
     p.add_argument("--session", default="",
                    help="Optional cua-driver session label (omit when the transport has none).")
+    p.add_argument("--no-cursor", action="store_true",
+                   help="Leave cua-driver's agent cursor at its defaults. Otherwise it stays "
+                        "visible for the run, starts at your pointer and glides to each "
+                        "target (also off with JEV_CURSOR=off).")
     p.add_argument("--json", action="store_true")
     args = p.parse_args(argv)
+    CURSOR["on"] = not args.no_cursor and \
+        os.environ.get("JEV_CURSOR", "").strip().lower() not in ("off", "0", "false", "no")
+    CURSOR["placed"] = False
+    own_session = False
+    if CURSOR["on"] and not args.session:
+        # The cursor calls need a named session; the label is what the overlay shows.
+        args.session, own_session = f"jev-{os.getpid()}", True
     # Only a plan can find its own window (it may be the one that opens the app), so the
     # plain loop still refuses to start without both, exactly as when they were required.
     missing = [flag for flag, value in (("--pid", args.pid), ("--window-id", args.window_id))
@@ -1262,11 +1345,13 @@ def main(argv: list[str] | None = None) -> int:
     try:
         if args.session:
             driver.tool("start_session", {"session": args.session})
+            cursor_setup(driver, args.session)
         if use_plan:
             outcome = run_plan(driver, where, args, values, regions_cap)
         elif not _aim(driver, where):
             print("  no window to act on")
         else:
+            cursor_start(driver, args.session, where["pid"], where["window_id"])
             log: list[dict] = []
             outcome = run_goal(driver, where["pid"], where["window_id"], args.session, args.goal,
                                expect=args.expect, values=values, regions_cap=regions_cap,
@@ -1281,6 +1366,8 @@ def main(argv: list[str] | None = None) -> int:
                 rows = element_rows(final, regions_cap, tokens)
         except Exception:  # noqa: BLE001
             pass
+        if own_session:
+            _cursor_call(driver, "end_session", {"session": args.session})
         driver.stop()
 
     steps, abstained = outcome["used"], outcome["abstained"]
