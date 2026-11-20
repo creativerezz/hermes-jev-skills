@@ -111,6 +111,14 @@ If the driver, the key or the target is unavailable: stop and say what is missin
 
 `jev choose --mock` answers `reobserve` with no network call, for testing your loop.
 
+## Is it working? (health check, in this order)
+
+1. `jev doctor` — key present, Jev reachable.
+2. `jev choose < req.json` with a small harmless request (two regions, two clicks plus `reobserve`/`abstain`): expect the obvious id at high confidence in under ~0.5 s. `--mock` only proves the loop wiring.
+3. `which cua-driver`. `cua-driver status` saying the daemon is not running and `permissions status` saying `unknown` is **normal** — the runner spawns the driver over MCP itself; do not run `permissions grant` on that basis.
+4. Co-Agent: `curl -s -m 3 http://127.0.0.1:8792/` and `coagent_cu.py status`. No answer/no token means it isn't installed and the bundled runner is the path — not a failure.
+5. End-to-end proof: `python3 scripts/smoke_gui_fixture.py` from the source checkout (on this Mac `~/Developer/agents-tools/hermes-jev-skills`). Both runs `verified: true` with one activation each also proves Accessibility permission is live. Report it as AX-path proof only, never as proof for custom-drawn apps.
+
 ## Bundled runner
 
 The loop above is the contract. `scripts/jev_gui_agent.py` is a working implementation of it —
@@ -142,6 +150,13 @@ disappears when the run ends its session. Every move is window-scoped, so the pe
 pointer is never moved, and a failing cursor call is ignored rather than failing the action.
 `move_cursor` takes screen points here, the same space as each row's frame. `--no-cursor` or
 `JEV_CURSOR=off` leaves the driver's defaults alone (no session, no cursor calls).
+When probing the driver yourself, never give `move_cursor` a desktop target or scope: that
+moves the person's real pointer. For the cursor tool facts, how to probe driver behaviour on a
+throwaway window, and how to change and test the runner, see
+`references/cua-driver-cursor-and-runner-changes.md`. To trigger the runner from a global
+hotkey, typed (Raycast script command) or spoken (native menu bar app with speech-to-text and an
+audio-reactive orb), including front-app targeting, env loading, signing and testing, see
+`references/hotkey-launcher.md`.
 
 If the AX snapshot contains only window chrome and the macOS menu bar (as Epic Games
 Launcher can), the runner now stops with `no interactive elements observed` rather than
@@ -199,12 +214,29 @@ What it does:
    expected final state independently, and use per-hop checks for consequential actions.
 
 `--pid` and `--window-id` become optional: after `open_app` or `open_url` the runner aims at the
-window that opened, and with neither it starts from the front window. `--max-steps` stays the
+window that opened, with `--pid` alone it takes that app's front window, and with neither it
+starts from the front window. Prefer passing `--pid` of the frontmost app (`lsappinfo front` →
+`lsappinfo info -only pid`): z-order alone is fooled by system surfaces — Stage Manager's
+`WindowManager` lists its side-strip thumbnails as layer-0 "App Icon Window" windows above
+every real app, so a run whose `window_title` is "App Icon Window" aimed at the wrong thing. `--max-steps` stays the
 ceiling on Jev calls for the whole command, not per step.
 
 It fails open. No key, a timeout, a reply that is not a valid plan: the goal runs as one loop,
 exactly as without the flag, and the result says `"plan": {"status": "fallback", "reason": ...}`
-so an outage is never mistaken for a plan. A step that fails ends the plan, because the steps
+so an outage is never mistaken for a plan. Always read `plan.reason`: `credits_exhausted` or an
+auth error means the planner endpoint is dead, not the command. Point it at any
+OpenAI-compatible endpoint with `TEXT_MODEL_BASE_URL` + `TEXT_MODEL_API_KEY` + `JEV_PLAN_MODEL`
+(Vercel AI Gateway `https://ai-gateway.vercel.sh/v1` with `openai/gpt-4.1-mini` or
+`google/gemini-2.5-flash` both plan correctly in ~1 s; `gemini-2.5-flash-lite` fails the strict
+schema) and test with `jevkit.plan.plan(...)` before wiring it in. To plan on the person's
+ChatGPT/Codex subscription instead, set `TEXT_MODEL_BASE_URL=https://chatgpt.com/backend-api/codex`
+(jevkit then speaks the streamed Responses API), `JEV_PLAN_MODEL=gpt-6-luna` and
+`TEXT_MODEL_API_KEY=$(~/.hermes/scripts/codex_access_token.sh)` — see
+`references/planner-endpoints.md` for the token rules and model limits.
+
+Without `--expect` a run exits 4 even when every step worked. Judge such runs by
+`plan.steps[*].ok` (all ok = done; the first not-ok step's `detail` says where it stopped), and
+never report exit 4 alone as a failure. A step that fails ends the plan, because the steps
 after it assumed it happened; the run then reports unverified (exit 4). Rerun without `--plan`
 or take that hop by hand.
 

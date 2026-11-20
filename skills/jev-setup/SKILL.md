@@ -31,7 +31,8 @@ If more than one key exists, TypeSafe is used: an existing install never starts 
 
 ## Flow
 
-1. Check the state: `jev doctor`. If `key.present` is true and `jev.reachable` is true, you are done.
+1. Check the state: `jev doctor`. If `key.present` is true and `jev.reachable` is true, you are done — `key.source: environment` is a valid key too, so do not start `setup-key` over it. Still read `routing.warnings` / `price_unknown` and report them; fixing them is `jev-model-routing` work.
+   - `jev: command not found` is not a key problem. Check `ls -la ~/.local/bin/jev` for a dangling symlink first (the source checkout gets moved, e.g. into `~/Developer/agents-tools/hermes-jev-skills`); re-point it with `ln -sfn <checkout>/bin/jev ~/.local/bin/jev` and rerun `jev doctor` before touching any key.
 2. Start the private key page:
 
    ```bash

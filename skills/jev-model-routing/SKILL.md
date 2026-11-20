@@ -82,6 +82,13 @@ On Hermes, `jev lane shadow` (from cron) classifies new Kanban cards and logs wh
 - Specialties are `general`, `coding`, `writing`, `research`, `vision`. A missing specialty falls back to `general`. A pool never falls down a tier, only up.
 - When the person names a model they like for something, put it first in that pool. Do not invent model ids: copy them from `jev models list --search <name>`.
 
+### Fixing `jev doctor` routing warnings
+
+- **Dead specialty cell** ("leads with the same model as general"): deleting the pool does not fix it — a missing specialty falls through to `general` and is flagged the same way. Put a *different* model first. For `writing`, a Claude ladder works: simple → `claude-haiku-5.5`, medium → `claude-sonnet-5.5`, hard → `claude-opus-5.5`.
+- List the lead model once per provider prefix the profiles might be on (`anthropic:claude-x-5-5`, `github-copilot:claude-x.5`, `openrouter:anthropic/claude-x.5`, `vercel:anthropic/claude-x.5` — note anthropic uses dashes, the others dots), then keep the first two general-pool models as fallbacks. The plugin swaps the model, not the provider connection, so a pool that lists one provider only routes for that provider.
+- **`price_unknown`**: the model leading that pool has no catalog price, so the tier price order can't be confirmed (and large-context turns keep the current model). Lead with a priced model instead.
+- Procedure: back up `routing.json` (`cp routing.json routing.json.bak-$(date +%Y%m%d%H%M)`), compare prices with `jev models list --search`, edit the JSON in code (not by hand), rerun `jev doctor` until `warnings` is gone, and report the per-tier cost change against the old lead. Flag a cost increase and offer the cheaper alternative.
+
 ## Guarantees you can rely on
 
 - Hard is earned: it needs real probability mass on "substantial" or "expert" (0.6 by default), read from the per-level spread Jev returns, never from an averaged score.
